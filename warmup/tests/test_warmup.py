@@ -79,3 +79,73 @@ def test_week_filter_and_pi_content():
             assert "Trilles LLC" not in email.body
             for r in tpl["replies"]:
                 content.check_clean(r.format(first="Sam", day="Friday", firm="X", n="two", time="10:00", tool="Slack", matter="m"))
+
+
+def _fake_google(monkeypatch):
+    """Stub googleapiclient.errors.HttpError so the retry logic is testable without the library."""
+    import sys
+    import types
+
+    class FakeResp:
+        def __init__(self, status):
+            self.status = status
+
+    class FakeHttpError(Exception):
+        def __init__(self, status):
+            super().__init__(f"http {status}")
+            self.resp = FakeResp(status)
+
+    pkg = types.ModuleType("googleapiclient")
+    errors = types.ModuleType("googleapiclient.errors")
+    errors.HttpError = FakeHttpError
+    pkg.errors = errors
+    monkeypatch.setitem(sys.modules, "googleapiclient", pkg)
+    monkeypatch.setitem(sys.modules, "googleapiclient.errors", errors)
+    return FakeHttpError
+
+
+def _client_with(outcomes, monkeypatch):
+    """GmailClient whose requests fail/succeed according to `outcomes` (exception or value)."""
+    import time
+
+    from warmup.gmail import GmailClient
+
+    sleeps = []
+    monkeypatch.setattr(time, "sleep", lambda s: sleeps.append(s))
+    calls = []
+
+    class Req:
+        def execute(self):
+            calls.append(1)
+            out = outcomes[len(calls) - 1]
+            if isinstance(out, Exception):
+                raise out
+            return out
+
+    client = GmailClient.__new__(GmailClient)
+    client.svc = object()
+    client._build = lambda: object()
+    return client, (lambda svc: Req()), calls, sleeps
+
+
+def test_gmail_retries_transient_5xx(monkeypatch):
+    import pytest
+
+    err = _fake_google(monkeypatch)
+    # 503 then 500 then success: retried with backoff 2s, 4s
+    client, make, calls, sleeps = _client_with([err(503), err(500), {"ok": 1}], monkeypatch)
+    assert client._run(make) == {"ok": 1}
+    assert len(calls) == 3 and sleeps == [2, 4]
+    # 429 is retried too
+    client, make, calls, sleeps = _client_with([err(429), {"ok": 2}], monkeypatch)
+    assert client._run(make) == {"ok": 2} and len(calls) == 2
+    # persistent 503: gives up after 5 attempts and raises
+    client, make, calls, sleeps = _client_with([err(503)] * 5, monkeypatch)
+    with pytest.raises(err):
+        client._run(make)
+    assert len(calls) == 5 and sleeps == [2, 4, 8, 16]
+    # non-transient errors (401/403/404) are raised immediately
+    client, make, calls, sleeps = _client_with([err(403), {"ok": 3}], monkeypatch)
+    with pytest.raises(err):
+        client._run(make)
+    assert len(calls) == 1 and sleeps == []

@@ -137,16 +137,29 @@ class GmailClient:
         self._build = lambda: build("gmail", "v1", credentials=self._creds, cache_discovery=False)
         self.svc = self._build()
 
-    def _run(self, make, attempts: int = 3):
-        """Execute a request; on a dropped connection (e.g. SSLEOFError after a long idle wait),
-        rebuild the client with a fresh connection and retry."""
+    # Transient Google errors worth retrying: rate limit and server-side failures.
+    RETRY_HTTP_STATUS = frozenset({429, 500, 502, 503, 504})
+
+    def _run(self, make, attempts: int = 5):
+        """Execute a request with bounded retries and backoff.
+
+        * dropped connection (e.g. SSLEOFError after a long idle wait): rebuild the client with a
+          fresh connection and retry;
+        * transient Google HTTP errors (429, 500, 502, 503, 504): wait (2, 4, 8, 16 s) and retry.
+        Any other error, or the last failed attempt, is raised unchanged."""
         import time as _time
 
         import httplib2
+        from googleapiclient.errors import HttpError
 
         for i in range(attempts):
             try:
                 return make(self.svc).execute()
+            except HttpError as e:
+                status = getattr(getattr(e, "resp", None), "status", None)
+                if status not in self.RETRY_HTTP_STATUS or i == attempts - 1:
+                    raise
+                _time.sleep(2 * 2 ** i)
             except (OSError, httplib2.HttpLib2Error):
                 if i == attempts - 1:
                     raise
